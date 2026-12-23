@@ -3,34 +3,56 @@ import { useEffect, useMemo, useState } from 'react';
 const STORAGE_KEY = 'control_financiero_movimientos_v1';
 const LEGACY_KEYS = ['movimientos', 'controlFinancieroMovimientos'];
 
-const getMonthKey = (fechaISO) =>
-  typeof fechaISO === 'string' && fechaISO.length >= 7 ? fechaISO.slice(0, 7) : '';
+const CATEGORIAS = [
+  '🛒 Alimentación',
+  '🏠 Vivienda / Arriendo',
+  '🚗 Transporte',
+  '💡 Servicios / Cuentas',
+  '🎬 Ocio y Salidas',
+  '🏥 Salud',
+  '🏦 Ahorro / Inversión',
+  '💼 Sueldo / Otros Ingresos',
+  '🤝 Préstamo (Por pagar)',
+];
 
-function normalizarTipo(tipo) {
-  if (tipo === 'ingreso' || tipo === 'gasto' || tipo === 'prestamo' || tipo === 'abono_prestamo') {
-    return tipo;
-  }
-  return 'gasto';
-}
+const getMonthKey = (f) => (typeof f === 'string' && f.length >= 7 ? f.slice(0, 7) : '');
+const normTipo = (t) =>
+  ['ingreso', 'gasto', 'prestamo', 'abono_prestamo'].includes(t) ? t : 'gasto';
 
-function cargarMovimientosIniciales() {
+const fmtMoney = (v) =>
+  new Intl.NumberFormat('es-CL', {
+    style: 'currency',
+    currency: 'CLP',
+    maximumFractionDigits: 0,
+  }).format(Number(v) || 0);
+
+const fmtMes = (ym) => {
+  const [y, m] = ym.split('-').map(Number);
+  if (!y || !m) return ym;
+  return new Date(Date.UTC(y, m - 1, 15)).toLocaleDateString('es-CL', {
+    month: 'long',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+};
+
+function cargarInicial() {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return parsed;
+      const p = JSON.parse(raw);
+      if (Array.isArray(p)) return p;
     }
-
-    for (const key of LEGACY_KEYS) {
-      const legacyRaw = localStorage.getItem(key);
-      if (!legacyRaw) continue;
-      const parsedLegacy = JSON.parse(legacyRaw);
-      if (Array.isArray(parsedLegacy)) {
-        return parsedLegacy.map((m) => ({
+    for (const k of LEGACY_KEYS) {
+      const lr = localStorage.getItem(k);
+      if (!lr) continue;
+      const lp = JSON.parse(lr);
+      if (Array.isArray(lp)) {
+        return lp.map((m) => ({
           ...m,
           id: m.id ?? crypto.randomUUID(),
-          tipo: normalizarTipo(m.tipo),
-          monto: Number(m.monto) || 0,
+          tipo: normTipo(m.tipo),
+          monto: Math.abs(Number(m.monto) || 0),
         }));
       }
     }
@@ -40,44 +62,42 @@ function cargarMovimientosIniciales() {
   }
 }
 
-function calcularMetricasHastaMes(movimientos, mesLimite, { inclusive }) {
-  return movimientos.reduce(
+function acumularHasta(movs, limite, inclusive) {
+  return movs.reduce(
     (acc, m) => {
-      const clave = getMonthKey(m.fecha);
-      if (!clave) return acc;
-
-      const enRango = inclusive ? clave <= mesLimite : clave < mesLimite;
-      if (!enRango) return acc;
-
-      const monto = Number(m.monto) || 0;
-      const tipo = normalizarTipo(m.tipo);
-
-      if (tipo === 'ingreso') {
-        acc.balance += monto;
-      } else if (tipo === 'gasto') {
-        acc.balance -= monto;
-      } else if (tipo === 'prestamo') {
-        acc.prestamosPorPagar += monto;
-      } else if (tipo === 'abono_prestamo') {
-        acc.prestamosPorPagar = Math.max(0, acc.prestamosPorPagar - monto);
+      const k = getMonthKey(m.fecha);
+      if (!k) return acc;
+      if (!(inclusive ? k <= limite : k < limite)) return acc;
+      const monto = Math.abs(Number(m.monto) || 0);
+      const tipo = normTipo(m.tipo);
+      if (tipo === 'ingreso') acc.balance += monto;
+      else if (tipo === 'gasto') acc.balance -= monto;
+      else if (tipo === 'prestamo') acc.deuda += monto;
+      else if (tipo === 'abono_prestamo') {
+        acc.deuda = Math.max(0, acc.deuda - monto);
         acc.balance -= monto;
       }
-
       return acc;
     },
-    { balance: 0, prestamosPorPagar: 0 }
+    { balance: 0, deuda: 0 }
   );
 }
 
-export function useControlFinanciero(mesActual = '2026-12') {
-  const [movimientos, setMovimientos] = useState(cargarMovimientosIniciales);
+export default function App() {
+  const [mesActual, setMesActual] = useState('2026-12');
+  const [oscuro, setOscuro] = useState(false);
+  const [movimientos, setMovimientos] = useState(cargarInicial);
+
+  const [tipo, setTipo] = useState('gasto');
+  const [fecha, setFecha] = useState('2026-12-23');
+  const [descripcion, setDescripcion] = useState('');
+  const [monto, setMonto] = useState('');
+  const [categoria, setCategoria] = useState(CATEGORIAS[0]);
 
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(movimientos));
-    } catch {
-      // Ignorar errores de cuota o modo privado
-    }
+    } catch {}
   }, [movimientos]);
 
   const movimientosMes = useMemo(
@@ -88,77 +108,212 @@ export function useControlFinanciero(mesActual = '2026-12') {
     [movimientos, mesActual]
   );
 
-  const arrastre = useMemo(
-    () => calcularMetricasHastaMes(movimientos, mesActual, { inclusive: false }),
-    [movimientos, mesActual]
-  );
+  const arrastre = useMemo(() => acumularHasta(movimientos, mesActual, false), [movimientos, mesActual]);
 
-  const cierre = useMemo(
-    () => calcularMetricasHastaMes(movimientos, mesActual, { inclusive: true }),
-    [movimientos, mesActual]
-  );
-
-  const resumenMes = useMemo(() => {
-    let ingresos = 0;
-    let gastos = 0;
-    let prestamosNuevos = 0;
-    let abonosPrestamos = 0;
-
+  const resumen = useMemo(() => {
+    let ingresos = 0,
+      gastos = 0,
+      prestamosNuevos = 0,
+      abonos = 0;
     for (const m of movimientosMes) {
-      const monto = Number(m.monto) || 0;
-      const tipo = normalizarTipo(m.tipo);
-      if (tipo === 'ingreso') ingresos += monto;
-      else if (tipo === 'gasto') gastos += monto;
-      else if (tipo === 'prestamo') prestamosNuevos += monto;
-      else if (tipo === 'abono_prestamo') abonosPrestamos += monto;
+      const montoNum = Math.abs(Number(m.monto) || 0);
+      const t = normTipo(m.tipo);
+      if (t === 'ingreso') ingresos += montoNum;
+      else if (t === 'gasto') gastos += montoNum;
+      else if (t === 'prestamo') prestamosNuevos += montoNum;
+      else if (t === 'abono_prestamo') abonos += montoNum;
     }
-
-    const balanceMes = ingresos - gastos - abonosPrestamos;
-    const balanceDisponible = arrastre.balance + balanceMes;
-    const prestamosPorPagar = Math.max(
-      0,
-      arrastre.prestamosPorPagar + prestamosNuevos - abonosPrestamos
-    );
-    const usoPresupuestoPct =
-      ingresos > 0 ? Math.min(999, Math.round((gastos / ingresos) * 100)) : 0;
-
+    const balanceDisponible = arrastre.balance + ingresos - gastos - abonos;
+    const prestamosPorPagar = Math.max(0, arrastre.deuda + prestamosNuevos - abonos);
+    const usoPct = ingresos > 0 ? Math.min(999, Math.round((gastos / ingresos) * 100)) : 0;
     return {
       ingresos,
       gastos,
-      prestamosNuevos,
-      abonosPrestamos,
-      balanceMes,
-      saldoArrastre: arrastre.balance,
-      prestamosArrastre: arrastre.prestamosPorPagar,
-      balanceDisponible,
       prestamosPorPagar,
-      cierreBalance: cierre.balance,
-      cierrePrestamosPorPagar: cierre.prestamosPorPagar,
-      usoPresupuestoPct,
+      balanceDisponible,
+      saldoArrastre: arrastre.balance,
+      prestamosArrastre: arrastre.deuda,
+      usoPct,
     };
-  }, [movimientosMes, arrastre, cierre]);
+  }, [movimientosMes, arrastre]);
 
-  const agregarMovimiento = (mov) => {
-    const nuevo = {
-      id: mov.id ?? crypto.randomUUID(),
-      fecha: mov.fecha || `${mesActual}-01`,
-      tipo: normalizarTipo(mov.tipo),
-      descripcion: (mov.descripcion || '').trim(),
-      monto: Math.abs(Number(mov.monto) || 0),
-      categoria: mov.categoria || 'General',
-    };
-    setMovimientos((prev) => [...prev, nuevo]);
+  const agregarMovimiento = (e) => {
+    e.preventDefault();
+    const valor = Math.abs(Number(monto) || 0);
+    if (!valor) return;
+    setMovimientos((prev) => [
+      ...prev,
+      {
+        id: crypto.randomUUID(),
+        fecha: fecha || `${mesActual}-01`,
+        tipo: normTipo(tipo),
+        descripcion: descripcion.trim(),
+        monto: valor,
+        categoria,
+      },
+    ]);
+    setDescripcion('');
+    setMonto('');
   };
 
-  const eliminarMovimiento = (id) => {
+  const eliminarMovimiento = (id) =>
     setMovimientos((prev) => prev.filter((m) => m.id !== id));
+
+  const exportarCSV = () => {
+    const filas = [
+      ['Fecha', 'Tipo', 'Categoría', 'Descripción', 'Monto'],
+      [`${mesActual}-01`, 'arrastre_balance', 'Arrastre', 'Saldo arrastrado', resumen.saldoArrastre],
+      [`${mesActual}-01`, 'arrastre_prestamos', 'Arrastre', 'Deuda arrastrada', resumen.prestamosArrastre],
+      ...movimientosMes.map((m) => [
+        m.fecha,
+        m.tipo,
+        m.categoria,
+        `"${(m.descripcion || '').replaceAll('"', '""')}"`,
+        m.monto,
+      ]),
+    ];
+    const blob = new Blob([filas.map((r) => r.join(',')).join('\n')], {
+      type: 'text/csv;charset=utf-8;',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `control-financiero-${mesActual}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
-  return {
-    movimientos,
-    movimientosMes,
-    resumenMes,
-    agregarMovimiento,
-    eliminarMovimiento,
-  };
+  return (
+    <div className={oscuro ? 'dark min-h-screen bg-slate-950 text-slate-100' : 'min-h-screen bg-slate-50 text-slate-900'}>
+      <div className="mx-auto max-w-4xl space-y-6 px-4 py-6">
+        <header className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-2xl font-bold">💰 Control Financiero</h1>
+            <p className="text-sm text-slate-500">
+              Presupuesto mensual con arrastre automático · {fmtMes(mesActual)}
+            </p>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="month"
+              value={mesActual}
+              onChange={(e) => {
+                setMesActual(e.target.value);
+                setFecha(`${e.target.value}-01`);
+              }}
+              className="rounded-lg border px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900"
+            />
+            <button
+              type="button"
+              onClick={() => setOscuro((v) => !v)}
+              className="rounded-lg border px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900"
+            >
+              {oscuro ? '☀️ Claro' : '🌙 Oscuro'}
+            </button>
+            <button
+              type="button"
+              onClick={exportarCSV}
+              className="rounded-lg border px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900"
+            >
+              Exportar CSV
+            </button>
+          </div>
+        </header>
+
+        <section className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <div className="rounded-xl border bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <p className="text-xs font-semibold uppercase text-slate-500">Ingresos del mes</p>
+            <p className="mt-1 text-2xl font-bold text-emerald-600">{fmtMoney(resumen.ingresos)}</p>
+          </div>
+          <div className="rounded-xl border bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <p className="text-xs font-semibold uppercase text-slate-500">Gastos del mes</p>
+            <p className="mt-1 text-2xl font-bold text-rose-600">{fmtMoney(resumen.gastos)}</p>
+          </div>
+          <div className="rounded-xl border border-amber-300 bg-white p-4 dark:border-amber-700/60 dark:bg-slate-900">
+            <p className="text-xs font-semibold uppercase text-amber-600">Por pagar (Préstamos)</p>
+            <p className="mt-1 text-2xl font-bold text-amber-500">{fmtMoney(resumen.prestamosPorPagar)}</p>
+            <p className="mt-1 text-xs text-slate-500">Arrastre deuda: {fmtMoney(resumen.prestamosArrastre)}</p>
+          </div>
+          <div className="rounded-xl border bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+            <p className="text-xs font-semibold uppercase text-slate-500">Balance disponible</p>
+            <p className="mt-1 text-2xl font-bold">{fmtMoney(resumen.balanceDisponible)}</p>
+            <p className="mt-1 text-xs text-slate-500">Arrastre saldo: {fmtMoney(resumen.saldoArrastre)}</p>
+          </div>
+        </section>
+
+        <section className="rounded-xl border bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-2 flex justify-between text-sm">
+            <span>Uso del Presupuesto (Gastos vs. Ingresos reales)</span>
+            <span className="font-semibold">{resumen.usoPct}%</span>
+          </div>
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200 dark:bg-slate-800">
+            <div className="h-full bg-blue-600 transition-all" style={{ width: `${Math.min(100, resumen.usoPct)}%` }} />
+          </div>
+        </section>
+
+        <form onSubmit={agregarMovimiento} className="space-y-4 rounded-xl border bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <h2 className="text-lg font-semibold">Nuevo Movimiento</h2>
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-500">Tipo</label>
+              <select value={tipo} onChange={(e) => setTipo(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
+                <option value="gasto">Gasto (-)</option>
+                <option value="ingreso">Ingreso (+)</option>
+                <option value="prestamo">Préstamo recibido (+ / Por pagar)</option>
+                <option value="abono_prestamo">Abono a préstamo (- deuda / - balance)</option>
+              </select>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-500">Fecha</label>
+              <input type="date" value={fecha} onChange={(e) => setFecha(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-500">Descripción</label>
+              <input type="text" placeholder="Ej. Supermercado, Sueldo..." value={descripcion} onChange={(e) => setDescripcion(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold uppercase text-slate-500">Monto</label>
+              <input type="number" min="0" step="any" placeholder="0" value={monto} onChange={(e) => setMonto(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-slate-700 dark:bg-slate-950" />
+            </div>
+          </div>
+          <div>
+            <label className="block text-xs font-semibold uppercase text-slate-500">Categoría</label>
+            <select value={categoria} onChange={(e) => setCategoria(e.target.value)} className="mt-1 w-full rounded-lg border px-3 py-2 dark:border-slate-700 dark:bg-slate-950">
+              {CATEGORIAS.map((c) => <option key={c} value={c}>{c}</option>)}
+            </select>
+          </div>
+          <button type="submit" className="w-full rounded-lg bg-blue-600 py-2.5 font-semibold text-white hover:bg-blue-700">
+            Agregar Movimiento
+          </button>
+        </form>
+
+        <section className="rounded-xl border bg-white p-5 dark:border-slate-800 dark:bg-slate-900">
+          <div className="mb-3 flex items-center justify-between">
+            <h2 className="text-lg font-semibold">Movimientos del Mes</h2>
+            <span className="text-sm text-slate-500">{movimientosMes.length} registros</span>
+          </div>
+          {movimientosMes.length === 0 ? (
+            <p className="text-sm text-slate-500">No hay movimientos registrados en este mes.</p>
+          ) : (
+            <ul className="divide-y dark:divide-slate-800">
+              {movimientosMes.map((m) => (
+                <li key={m.id} className="flex items-center justify-between py-2.5 text-sm">
+                  <div>
+                    <p className="font-medium">{m.descripcion || m.categoria}</p>
+                    <p className="text-xs text-slate-500">{m.fecha} · {m.categoria} · {m.tipo}</p>
+                  </div>
+                  <div className="flex items-center gap-3">
+                    <span className="font-semibold">{fmtMoney(m.monto)}</span>
+                    <button type="button" onClick={() => eliminarMovimiento(m.id)} className="text-xs text-rose-600 hover:underline">
+                      Eliminar
+                    </button>
+                  </div>
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+      </div>
+    </div>
+  );
 }
