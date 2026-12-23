@@ -1,0 +1,164 @@
+import { useEffect, useMemo, useState } from 'react';
+
+const STORAGE_KEY = 'control_financiero_movimientos_v1';
+const LEGACY_KEYS = ['movimientos', 'controlFinancieroMovimientos'];
+
+const getMonthKey = (fechaISO) =>
+  typeof fechaISO === 'string' && fechaISO.length >= 7 ? fechaISO.slice(0, 7) : '';
+
+function normalizarTipo(tipo) {
+  if (tipo === 'ingreso' || tipo === 'gasto' || tipo === 'prestamo' || tipo === 'abono_prestamo') {
+    return tipo;
+  }
+  return 'gasto';
+}
+
+function cargarMovimientosIniciales() {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    }
+
+    for (const key of LEGACY_KEYS) {
+      const legacyRaw = localStorage.getItem(key);
+      if (!legacyRaw) continue;
+      const parsedLegacy = JSON.parse(legacyRaw);
+      if (Array.isArray(parsedLegacy)) {
+        return parsedLegacy.map((m) => ({
+          ...m,
+          id: m.id ?? crypto.randomUUID(),
+          tipo: normalizarTipo(m.tipo),
+          monto: Number(m.monto) || 0,
+        }));
+      }
+    }
+    return [];
+  } catch {
+    return [];
+  }
+}
+
+function calcularMetricasHastaMes(movimientos, mesLimite, { inclusive }) {
+  return movimientos.reduce(
+    (acc, m) => {
+      const clave = getMonthKey(m.fecha);
+      if (!clave) return acc;
+
+      const enRango = inclusive ? clave <= mesLimite : clave < mesLimite;
+      if (!enRango) return acc;
+
+      const monto = Number(m.monto) || 0;
+      const tipo = normalizarTipo(m.tipo);
+
+      if (tipo === 'ingreso') {
+        acc.balance += monto;
+      } else if (tipo === 'gasto') {
+        acc.balance -= monto;
+      } else if (tipo === 'prestamo') {
+        acc.prestamosPorPagar += monto;
+      } else if (tipo === 'abono_prestamo') {
+        acc.prestamosPorPagar = Math.max(0, acc.prestamosPorPagar - monto);
+        acc.balance -= monto;
+      }
+
+      return acc;
+    },
+    { balance: 0, prestamosPorPagar: 0 }
+  );
+}
+
+export function useControlFinanciero(mesActual = '2026-12') {
+  const [movimientos, setMovimientos] = useState(cargarMovimientosIniciales);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(movimientos));
+    } catch {
+      // Ignorar errores de cuota o modo privado
+    }
+  }, [movimientos]);
+
+  const movimientosMes = useMemo(
+    () =>
+      movimientos
+        .filter((m) => getMonthKey(m.fecha) === mesActual)
+        .sort((a, b) => (b.fecha || '').localeCompare(a.fecha || '')),
+    [movimientos, mesActual]
+  );
+
+  const arrastre = useMemo(
+    () => calcularMetricasHastaMes(movimientos, mesActual, { inclusive: false }),
+    [movimientos, mesActual]
+  );
+
+  const cierre = useMemo(
+    () => calcularMetricasHastaMes(movimientos, mesActual, { inclusive: true }),
+    [movimientos, mesActual]
+  );
+
+  const resumenMes = useMemo(() => {
+    let ingresos = 0;
+    let gastos = 0;
+    let prestamosNuevos = 0;
+    let abonosPrestamos = 0;
+
+    for (const m of movimientosMes) {
+      const monto = Number(m.monto) || 0;
+      const tipo = normalizarTipo(m.tipo);
+      if (tipo === 'ingreso') ingresos += monto;
+      else if (tipo === 'gasto') gastos += monto;
+      else if (tipo === 'prestamo') prestamosNuevos += monto;
+      else if (tipo === 'abono_prestamo') abonosPrestamos += monto;
+    }
+
+    const balanceMes = ingresos - gastos - abonosPrestamos;
+    const balanceDisponible = arrastre.balance + balanceMes;
+    const prestamosPorPagar = Math.max(
+      0,
+      arrastre.prestamosPorPagar + prestamosNuevos - abonosPrestamos
+    );
+    const usoPresupuestoPct =
+      ingresos > 0 ? Math.min(999, Math.round((gastos / ingresos) * 100)) : 0;
+
+    return {
+      ingresos,
+      gastos,
+      prestamosNuevos,
+      abonosPrestamos,
+      balanceMes,
+      saldoArrastre: arrastre.balance,
+      prestamosArrastre: arrastre.prestamosPorPagar,
+      balanceDisponible,
+      prestamosPorPagar,
+      cierreBalance: cierre.balance,
+      cierrePrestamosPorPagar: cierre.prestamosPorPagar,
+      usoPresupuestoPct,
+    };
+  }, [movimientosMes, arrastre, cierre]);
+
+  const agregarMovimiento = (mov) => {
+    const nuevo = {
+      id: mov.id ?? crypto.randomUUID(),
+      fecha: mov.fecha || `${mesActual}-01`,
+      tipo: normalizarTipo(mov.tipo),
+      descripcion: (mov.descripcion || '').trim(),
+      monto: Math.abs(Number(mov.monto) || 0),
+      categoria: mov.categoria || 'General',
+    };
+    setMovimientos((prev) => [...prev, nuevo]);
+  };
+
+  const eliminarMovimiento = (id) => {
+    setMovimientos((prev) => prev.filter((m) => m.id !== id));
+  };
+
+  return {
+    movimientos,
+    movimientosMes,
+    resumenMes,
+    agregarMovimiento,
+    eliminarMovimiento,
+  };
+}
