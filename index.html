@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Control Financiero</title>
+    <title>Control Financiero | React + Tailwind</title>
     <script src="https://cdn.tailwindcss.com"></script>
     <script>
       tailwind.config = { darkMode: 'class' };
@@ -11,6 +11,7 @@
     <script crossorigin src="https://unpkg.com/react@18/umd/react.development.js"></script>
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
   </head>
   <body>
     <div id="root"></div>
@@ -20,6 +21,7 @@
 
       const STORAGE_KEY = 'control_financiero_movimientos_v1';
       const LEGACY_KEYS = ['movimientos', 'controlFinancieroMovimientos'];
+      const TIPOS_VALIDOS = new Set(['ingreso', 'gasto', 'prestamo', 'abono_prestamo']);
 
       const CATEGORIAS = [
         '🛒 Alimentación',
@@ -34,8 +36,12 @@
       ];
 
       const getMonthKey = (f) => (typeof f === 'string' && f.length >= 7 ? f.slice(0, 7) : '');
-      const normTipo = (t) =>
-        ['ingreso', 'gasto', 'prestamo', 'abono_prestamo'].includes(t) ? t : 'gasto';
+      const normTipo = (t) => (TIPOS_VALIDOS.has(t) ? t : 'gasto');
+
+      const makeId = () =>
+        window.crypto && crypto.randomUUID
+          ? crypto.randomUUID()
+          : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
 
       const fmtMoney = (v) =>
         new Intl.NumberFormat('es-CL', {
@@ -45,7 +51,7 @@
         }).format(Number(v) || 0);
 
       const fmtMes = (ym) => {
-        const [y, m] = ym.split('-').map(Number);
+        const [y, m] = (ym || '').split('-').map(Number);
         if (!y || !m) return ym;
         return new Date(Date.UTC(y, m - 1, 15)).toLocaleDateString('es-CL', {
           month: 'long',
@@ -54,10 +60,45 @@
         });
       };
 
-      const makeId = () =>
-        window.crypto && crypto.randomUUID
-          ? crypto.randomUUID()
-          : `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      function descargarBlob(blob, nombreArchivo) {
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = nombreArchivo;
+        a.click();
+        URL.revokeObjectURL(url);
+      }
+
+      function normalizarFechaImportada(valor, fallbackMes) {
+        if (typeof valor === 'number' && window.XLSX && XLSX.SSF && XLSX.SSF.parse_date_code) {
+          const d = XLSX.SSF.parse_date_code(valor);
+          if (d && d.y && d.m && d.d) {
+            return `${String(d.y).padStart(4, '0')}-${String(d.m).padStart(2, '0')}-${String(d.d).padStart(2, '0')}`;
+          }
+        }
+        if (typeof valor === 'string' && valor.trim().length >= 10) {
+          return valor.trim().slice(0, 10);
+        }
+        return `${fallbackMes}-01`;
+      }
+
+      function normalizarFila(raw, fallbackMes) {
+        if (!raw || typeof raw !== 'object') return null;
+        const tipoRaw = String(raw.tipo || 'gasto').toLowerCase().trim();
+        if (tipoRaw.startsWith('arrastre_')) return null;
+
+        const monto = Math.abs(Number(raw.monto) || 0);
+        if (!monto) return null;
+
+        return {
+          id: raw.id ? String(raw.id) : makeId(),
+          fecha: normalizarFechaImportada(raw.fecha, fallbackMes),
+          tipo: normTipo(tipoRaw),
+          categoria: String(raw.categoria || CATEGORIAS[0]),
+          descripcion: String(raw.descripcion || '').trim(),
+          monto,
+        };
+      }
 
       function cargarInicial() {
         try {
@@ -110,6 +151,8 @@
         const [mesActual, setMesActual] = useState('2026-12');
         const [oscuro, setOscuro] = useState(false);
         const [movimientos, setMovimientos] = useState(cargarInicial);
+        const [modoImportacion, setModoImportacion] = useState('fusionar');
+        const [estadoArchivo, setEstadoArchivo] = useState('');
 
         const [tipo, setTipo] = useState('gasto');
         const [fecha, setFecha] = useState('2026-12-23');
@@ -188,20 +231,8 @@
         const exportarCSV = () => {
           const filas = [
             ['Fecha', 'Tipo', 'Categoría', 'Descripción', 'Monto'],
-            [
-              `${mesActual}-01`,
-              'arrastre_balance',
-              'Arrastre',
-              'Saldo arrastrado',
-              resumen.saldoArrastre,
-            ],
-            [
-              `${mesActual}-01`,
-              'arrastre_prestamos',
-              'Arrastre',
-              'Deuda arrastrada',
-              resumen.prestamosArrastre,
-            ],
+            [`${mesActual}-01`, 'arrastre_balance', 'Arrastre', 'Saldo arrastrado', resumen.saldoArrastre],
+            [`${mesActual}-01`, 'arrastre_prestamos', 'Arrastre', 'Deuda arrastrada', resumen.prestamosArrastre],
             ...movimientosMes.map((m) => [
               m.fecha,
               m.tipo,
@@ -210,20 +241,113 @@
               m.monto,
             ]),
           ];
-          const blob = new Blob([filas.map((r) => r.join(',')).join('\n')], {
-            type: 'text/csv;charset=utf-8;',
-          });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement('a');
-          a.href = url;
-          a.download = `control-financiero-${mesActual}.csv`;
-          a.click();
-          URL.revokeObjectURL(url);
+          descargarBlob(
+            new Blob([filas.map((r) => r.join(',')).join('\n')], {
+              type: 'text/csv;charset=utf-8;',
+            }),
+            `control-financiero-${mesActual}.csv`
+          );
+        };
+
+        const exportarJSON = () => {
+          const payload = {
+            app: 'control-financiero',
+            version: 1,
+            exportadoEn: new Date().toISOString(),
+            mesReferencia: mesActual,
+            movimientos,
+          };
+          descargarBlob(
+            new Blob([JSON.stringify(payload, null, 2)], {
+              type: 'application/json;charset=utf-8;',
+            }),
+            `control-financiero-${mesActual}.json`
+          );
+          setEstadoArchivo(`JSON exportado (${movimientos.length} movimientos).`);
+        };
+
+        const exportarExcel = () => {
+          if (!window.XLSX) {
+            alert('No se pudo cargar la librería Excel (SheetJS).');
+            return;
+          }
+          const filasMov = movimientos.map((m) => ({
+            id: m.id,
+            fecha: m.fecha,
+            tipo: m.tipo,
+            categoria: m.categoria,
+            descripcion: m.descripcion || '',
+            monto: Number(m.monto) || 0,
+          }));
+          const filasRes = [
+            { concepto: 'Mes seleccionado', valor: mesActual },
+            { concepto: 'Saldo arrastrado', valor: resumen.saldoArrastre },
+            { concepto: 'Deuda arrastrada', valor: resumen.prestamosArrastre },
+            { concepto: 'Ingresos del mes', valor: resumen.ingresos },
+            { concepto: 'Gastos del mes', valor: resumen.gastos },
+            { concepto: 'Balance disponible', valor: resumen.balanceDisponible },
+            { concepto: 'Préstamos por pagar', valor: resumen.prestamosPorPagar },
+          ];
+          const wb = XLSX.utils.book_new();
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(filasMov), 'Movimientos');
+          XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(filasRes), 'Resumen');
+          XLSX.writeFile(wb, `control-financiero-${mesActual}.xlsx`);
+          setEstadoArchivo(`Excel exportado (${filasMov.length} movimientos).`);
+        };
+
+        const importarArchivo = async (e) => {
+          const file = e.target.files?.[0];
+          if (!file) return;
+          try {
+            const nombre = file.name.toLowerCase();
+            let importados = [];
+
+            if (nombre.endsWith('.json')) {
+              const texto = await file.text();
+              const parsed = JSON.parse(texto);
+              const lista = Array.isArray(parsed) ? parsed : parsed?.movimientos;
+              if (!Array.isArray(lista)) {
+                throw new Error('El JSON no contiene un arreglo de movimientos válido.');
+              }
+              importados = lista.map((item) => normalizarFila(item, mesActual)).filter(Boolean);
+            } else if (nombre.endsWith('.xlsx') || nombre.endsWith('.xls') || nombre.endsWith('.csv')) {
+              if (!window.XLSX) {
+                throw new Error('No se pudo cargar la librería Excel (SheetJS).');
+              }
+              const buffer = await file.arrayBuffer();
+              const wb = XLSX.read(buffer, { type: 'array' });
+              const hoja = wb.Sheets['Movimientos'] || wb.Sheets[wb.SheetNames[0]];
+              const rows = XLSX.utils.sheet_to_json(hoja, { defval: '' });
+              importados = rows.map((row) => normalizarFila(row, mesActual)).filter(Boolean);
+            } else {
+              throw new Error('Formato no soportado. Usa .json, .xlsx, .xls o .csv.');
+            }
+
+            if (modoImportacion === 'reemplazar') {
+              setMovimientos(importados);
+              setEstadoArchivo(`Historial reemplazado con ${importados.length} movimientos.`);
+            } else {
+              let agregados = 0;
+              setMovimientos((prev) => {
+                const existentes = new Set(prev.map((m) => m.id));
+                const nuevos = importados.filter((m) => !existentes.has(m.id));
+                agregados = nuevos.length;
+                return [...prev, ...nuevos];
+              });
+              setEstadoArchivo(
+                `Importación completada: ${agregados} nuevos de ${importados.length} leídos.`
+              );
+            }
+          } catch (err) {
+            alert(err.message || 'Error al importar el archivo.');
+          } finally {
+            e.target.value = '';
+          }
         };
 
         return (
           <div className={oscuro ? 'dark min-h-screen bg-slate-950 text-slate-100' : 'min-h-screen bg-slate-50 text-slate-900'}>
-            <div className="mx-auto max-w-4xl space-y-6 px-4 py-6">
+            <div className="mx-auto max-w-5xl space-y-6 px-4 py-6">
               <header className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h1 className="text-2xl font-bold">💰 Control Financiero</h1>
@@ -231,7 +355,7 @@
                     Presupuesto mensual con arrastre automático · {fmtMes(mesActual)}
                   </p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <input
                     type="month"
                     value={mesActual}
@@ -255,8 +379,46 @@
                   >
                     Exportar CSV
                   </button>
+                  <button
+                    type="button"
+                    onClick={exportarJSON}
+                    className="rounded-lg border px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900"
+                  >
+                    Descargar JSON
+                  </button>
+                  <button
+                    type="button"
+                    onClick={exportarExcel}
+                    className="rounded-lg border px-3 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900"
+                  >
+                    Descargar Excel
+                  </button>
+                  <select
+                    value={modoImportacion}
+                    onChange={(e) => setModoImportacion(e.target.value)}
+                    className="rounded-lg border px-2.5 py-1.5 text-sm dark:border-slate-700 dark:bg-slate-900"
+                    title="Modo de carga"
+                  >
+                    <option value="fusionar">Fusionar</option>
+                    <option value="reemplazar">Reemplazar</option>
+                  </select>
+                  <label className="cursor-pointer rounded-lg bg-slate-900 px-3 py-1.5 text-sm font-medium text-white hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-700">
+                    Cargar JSON / Excel
+                    <input
+                      type="file"
+                      accept=".json,.xlsx,.xls,.csv"
+                      onChange={importarArchivo}
+                      className="hidden"
+                    />
+                  </label>
                 </div>
               </header>
+
+              {estadoArchivo && (
+                <p className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2 text-sm text-blue-800 dark:border-blue-800 dark:bg-blue-950/60 dark:text-blue-200">
+                  {estadoArchivo}
+                </p>
+              )}
 
               <section className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="rounded-xl border bg-white p-4 dark:border-slate-800 dark:bg-slate-900">
